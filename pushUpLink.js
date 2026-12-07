@@ -27,20 +27,32 @@ pool.on('error', (err) => {
 // rewritten. GPS noise on a stationary module is routinely a few tens of
 // metres, so the default sits well above that: without a floor the row would
 // be rewritten on jitter every time a module reports.
-// Location updates are OFF. Measured over 14 days, the module at "Bajo
-// puente" reported 6 fixes between 1 km and 51 km from its true position —
-// each one appearing twice with identical coordinates, which is a cached or
-// tower-derived position, not GPS scatter. It is mounted under a bridge, so
-// the receiver often cannot see sky. A single such fix clears any sane
-// distance threshold and becomes the module's stored position.
+// Location updates are back on, because they no longer act on a single fix.
+// They were disabled after the module at "Bajo puente" — mounted under a
+// bridge, so often unable to see sky — reported 6 fixes in 644 between 1 km
+// and 51 km out, each appearing twice with identical coordinates: a cached
+// or tower-derived position rather than GPS scatter. One such fix cleared
+// any distance threshold and became the stored position, and raising the
+// threshold changed only how often that happened, never the 51 km error.
 //
-// Raising the threshold does not help: at 100 m, 200 m or 500 m the stored
-// position still ends up 51 km out, because the outliers exceed all of them.
-// The fix is to stop trusting a single fix; see the median-of-N work on
-// feat/median-location-updates.
-//
-// Set location_updates_enabled=true to turn this back on as it is.
-const LOCATION_UPDATES_ENABLED = process.env.location_updates_enabled === 'true';
+// Set location_updates_enabled=false to turn them off again.
+const LOCATION_UPDATES_ENABLED = process.env.location_updates_enabled !== 'false';
+
+// How many recent fixes to combine when deciding where a module is. Six bad
+// fixes in 644 cannot move the median of ten, which is the whole point: a
+// threshold limits how far a bad fix moves the row, a median stops it
+// counting at all.
+const LOCATION_SAMPLE_SIZE = Number(process.env.location_sample_size) >= 3
+    ? Math.floor(Number(process.env.location_sample_size))
+    : 10;
+
+// Lower median of a numeric list. Taking the lower middle value rather than
+// averaging the two keeps the result a value the receiver actually reported,
+// so no synthetic coordinate is ever introduced.
+const medianOf = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.floor((sorted.length - 1) / 2)];
+};
 
 const LOCATION_UPDATE_THRESHOLD_M =
     Number(process.env.location_update_threshold_m) > 0
@@ -273,6 +285,39 @@ const updateModuleLocation = async (client, moduleId, lat, lon, ts) => {
         return; // this uplink carried no usable fix
     }
 
+    // Judge the position from this fix plus the module's recent history,
+    // never from this fix alone. The GPS row for the current uplink has not
+    // been written yet — checkAndInsertModuleId runs ahead of the sensor
+    // inserts — so it is added here explicitly.
+    const history = await client.query(
+        'SELECT lat, lon FROM GPS WHERE ModuleId = $1 '
+        + 'AND lat IS NOT NULL AND lon IS NOT NULL '
+        + 'ORDER BY timestamp DESC LIMIT $2',
+        [moduleId, LOCATION_SAMPLE_SIZE - 1]
+    );
+
+    const lats = [newLat];
+    const lons = [newLon];
+    for (const row of history.rows) {
+        const hLat = asCoordinate(row.lat, 90);
+        const hLon = asCoordinate(row.lon, 180);
+        if (hLat !== null && hLon !== null) {
+            lats.push(hLat);
+            lons.push(hLon);
+        }
+    }
+
+    // With only a fix or two there is nothing to outvote a bad one, so wait
+    // rather than act on a sample too small to be robust.
+    if (lats.length < 3) {
+        return;
+    }
+
+    // Median per axis. The pair is not necessarily one single reported fix,
+    // but each coordinate is, and both are immune to a minority of outliers.
+    const fixLat = medianOf(lats);
+    const fixLon = medianOf(lons);
+
     const { rows } = await client.query(
         'SELECT lat, lon FROM Modules WHERE ModuleId = $1',
         [moduleId]
@@ -289,21 +334,21 @@ const updateModuleLocation = async (client, moduleId, lat, lon, ts) => {
         // Registered before it had a fix, or stored garbage. Fill it in.
         reason = 'no location on record';
     } else {
-        const moved = distanceMetres(storedLat, storedLon, newLat, newLon);
+        const moved = distanceMetres(storedLat, storedLon, fixLat, fixLon);
         if (moved < LOCATION_UPDATE_THRESHOLD_M) {
             return; // within noise, leave the row alone
         }
-        reason = `moved ${Math.round(moved)}m`;
+        reason = `moved ${Math.round(moved)}m, median of ${lats.length} fixes`;
     }
 
     // timestamp travels with lat/lon so the column always means "when the
     // stored location was last set" rather than drifting out of step with it.
     await client.query(
         'UPDATE Modules SET lat = $2, lon = $3, timestamp = $4 WHERE ModuleId = $1',
-        [moduleId, newLat, newLon, ts]
+        [moduleId, fixLat, fixLon, ts]
     );
     console.log(
-        `ModuleId ${moduleId} location updated (${reason}): ${newLat}, ${newLon} at ${ts}`
+        `ModuleId ${moduleId} location updated (${reason}): ${fixLat}, ${fixLon} at ${ts}`
     );
 };
 
@@ -336,7 +381,9 @@ const insertFuelGaugeReading = async (client, moduleId, reading, ts) => {
 // above, not through these.
 module.exports = {
     distanceMetres,
+    medianOf,
     LOCATION_UPDATES_ENABLED,
+    LOCATION_SAMPLE_SIZE,
     asCoordinate,
     insertFuelGaugeReading,
     LOCATION_UPDATE_THRESHOLD_M,

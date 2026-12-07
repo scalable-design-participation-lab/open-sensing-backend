@@ -36,6 +36,10 @@ function loadApp(options = {}) {
                         throw new Error("injected failure on " + verb);
                     }
                     const sql = String(text);
+                    if (/SELECT\s+lat,\s*lon\s+FROM\s+GPS/i.test(sql)) {
+                        const fixes = options.recentFixes || [];
+                        return { rowCount: fixes.length, rows: fixes };
+                    }
                     if (/SELECT\s+lat,\s*lon\s+FROM\s+Modules/i.test(sql)) {
                         const row = options.storedLocation;
                         return { rowCount: row ? 1 : 0, rows: row ? [row] : [] };
@@ -52,7 +56,8 @@ function loadApp(options = {}) {
 
     let handler;
     const prevFlag = process.env.location_updates_enabled;
-    if (options.locationUpdates) process.env.location_updates_enabled = 'true';
+    if (options.locationUpdates === true) process.env.location_updates_enabled = 'true';
+    if (options.locationUpdates === false) process.env.location_updates_enabled = 'false';
     const stub = (p, exports) => { require.cache[p] = { id: p, filename: p, loaded: true, exports }; };
     stub(PG, { Pool: FakePool });
     stub(FF, { http: (_name, fn) => { handler = fn; } });
@@ -178,7 +183,8 @@ describe('pushUpLink connection handling', () => {
             state.rawQueries.findIndex((q) => /INSERT INTO Modules/i.test(q));
 
         it("fills in a location when the module has none on record", async () => {
-            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: null, lon: null } });
+            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: null, lon: null },
+                recentFixes: Array.from({ length: 9 }, () => ({ lat: 42.3398, lon: -71.0892 })) });
             await handler({ body: uplink({ Lat: 42.3398, Lon: -71.0892 }) }, fakeRes());
 
             const i = findUpdate(state);
@@ -188,7 +194,8 @@ describe('pushUpLink connection handling', () => {
         });
 
         it("leaves the row alone when the module has barely moved", async () => {
-            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
+            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true,
+                storedLocation: { lat: 42.3398, lon: -71.0892 }, recentFixes: Array.from({ length: 9 }, () => ({ lat: 42.3398, lon: -71.0892 })) });
             // ~11 m north: inside GPS noise, below the 100 m threshold
             await handler({ body: uplink({ Lat: 42.3399, Lon: -71.0892 }) }, fakeRes());
 
@@ -196,7 +203,8 @@ describe('pushUpLink connection handling', () => {
         });
 
         it("updates the row when the module has moved substantially", async () => {
-            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
+            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true,
+                storedLocation: { lat: 42.3398, lon: -71.0892 }, recentFixes: Array.from({ length: 9 }, () => ({ lat: 42.3498, lon: -71.0892 })) });
             // ~1.1 km north, well past the threshold
             await handler({ body: uplink({ Lat: 42.3498, Lon: -71.0892 }) }, fakeRes());
 
@@ -215,8 +223,9 @@ describe('pushUpLink connection handling', () => {
                 "should not even read the stored location");
         });
 
-        it("is OFF by default — a big move writes nothing", async () => {
+        it("writes nothing when location updates are turned off", async () => {
             const { handler, state } = loadApp({
+                locationUpdates: false,
                 moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 },
             });
             // ~1.1 km away: would update if the feature were enabled
@@ -228,6 +237,7 @@ describe('pushUpLink connection handling', () => {
 
         it("does not even read the stored location when disabled", async () => {
             const { handler, state } = loadApp({
+                locationUpdates: false,
                 moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 },
             });
             await handler({ body: uplink({ Lat: 42.3498, Lon: -71.0892 }) }, fakeRes());
@@ -260,6 +270,76 @@ describe('pushUpLink connection handling', () => {
 
             assert.ok(state.rawQueries.some((q) => /INSERT INTO Modules/i.test(q)));
             assert.strictEqual(findUpdate(state), -1, "the INSERT already carried the location");
+        });
+    });
+
+    describe("median of recent fixes", () => {
+        const UPLINK_TS = new Date(1762900000 * 1000);
+        const findUpdate = (state) =>
+            state.rawQueries.findIndex((q) => /UPDATE Modules SET lat/i.test(q));
+        // Bajo puente's true position, and the 51 km tower fix seen in the data
+        const TRUE_LAT = 19.283305, TRUE_LON = -99.138080;
+        const OUTLIER_LAT = 19.288987, OUTLIER_LON = -99.623779;
+
+        it("ignores a single 51 km outlier that history disagrees with", async () => {
+            const { handler, state } = loadApp({
+                locationUpdates: true, moduleExists: true,
+                storedLocation: { lat: TRUE_LAT, lon: TRUE_LON },
+                recentFixes: Array.from({ length: 9 }, () => ({ lat: TRUE_LAT, lon: TRUE_LON })),
+            });
+            await handler({ body: uplink({ Lat: OUTLIER_LAT, Lon: OUTLIER_LON }) }, fakeRes());
+
+            assert.strictEqual(findUpdate(state), -1,
+                "one bad fix must not outvote nine good ones");
+        });
+
+        it("still follows a genuine relocation once history agrees", async () => {
+            const { handler, state } = loadApp({
+                locationUpdates: true, moduleExists: true,
+                storedLocation: { lat: 42.3398, lon: -71.0892 },  // still in Boston
+                recentFixes: Array.from({ length: 9 }, () => ({ lat: TRUE_LAT, lon: TRUE_LON })),
+            });
+            await handler({ body: uplink({ Lat: TRUE_LAT, Lon: TRUE_LON }) }, fakeRes());
+
+            const i = findUpdate(state);
+            assert.notStrictEqual(i, -1, "a real move should still be followed");
+            assert.deepStrictEqual(state.params[i],
+                ["864622040846236", TRUE_LAT, TRUE_LON, UPLINK_TS]);
+        });
+
+        it("writes the median, not the incoming fix", async () => {
+            const { handler, state } = loadApp({
+                locationUpdates: true, moduleExists: true,
+                storedLocation: { lat: 42.3398, lon: -71.0892 },
+                recentFixes: Array.from({ length: 9 }, () => ({ lat: TRUE_LAT, lon: TRUE_LON })),
+            });
+            // incoming fix is 51 km off, but the nine agreeing ones win
+            await handler({ body: uplink({ Lat: OUTLIER_LAT, Lon: OUTLIER_LON }) }, fakeRes());
+
+            const i = findUpdate(state);
+            assert.notStrictEqual(i, -1);
+            assert.strictEqual(state.params[i][1], TRUE_LAT);
+            assert.strictEqual(state.params[i][2], TRUE_LON);
+        });
+
+        it("waits rather than act on too small a sample", async () => {
+            const { handler, state } = loadApp({
+                locationUpdates: true, moduleExists: true,
+                storedLocation: { lat: 42.3398, lon: -71.0892 },
+                recentFixes: [{ lat: TRUE_LAT, lon: TRUE_LON }],   // 1 + the incoming = 2
+            });
+            await handler({ body: uplink({ Lat: TRUE_LAT, Lon: TRUE_LON }) }, fakeRes());
+
+            assert.strictEqual(findUpdate(state), -1,
+                "two fixes cannot outvote anything");
+        });
+
+        it("takes the lower middle value, never a synthetic one", () => {
+            const { medianOf } = require("../pushUpLink.js");
+            assert.strictEqual(medianOf([1, 2, 3, 100]), 2);
+            assert.strictEqual(medianOf([3, 1, 2]), 2);
+            assert.strictEqual(medianOf([5]), 5);
+            assert.strictEqual(medianOf([10, 20]), 10);
         });
     });
 

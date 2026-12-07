@@ -51,6 +51,8 @@ function loadApp(options = {}) {
     }
 
     let handler;
+    const prevFlag = process.env.location_updates_enabled;
+    if (options.locationUpdates) process.env.location_updates_enabled = 'true';
     const stub = (p, exports) => { require.cache[p] = { id: p, filename: p, loaded: true, exports }; };
     stub(PG, { Pool: FakePool });
     stub(FF, { http: (_name, fn) => { handler = fn; } });
@@ -58,6 +60,8 @@ function loadApp(options = {}) {
     require(APP);
     delete require.cache[PG];
     delete require.cache[FF];
+    if (prevFlag === undefined) delete process.env.location_updates_enabled;
+    else process.env.location_updates_enabled = prevFlag;
 
     return { handler, state };
 }
@@ -174,7 +178,7 @@ describe('pushUpLink connection handling', () => {
             state.rawQueries.findIndex((q) => /INSERT INTO Modules/i.test(q));
 
         it("fills in a location when the module has none on record", async () => {
-            const { handler, state } = loadApp({ moduleExists: true, storedLocation: { lat: null, lon: null } });
+            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: null, lon: null } });
             await handler({ body: uplink({ Lat: 42.3398, Lon: -71.0892 }) }, fakeRes());
 
             const i = findUpdate(state);
@@ -184,7 +188,7 @@ describe('pushUpLink connection handling', () => {
         });
 
         it("leaves the row alone when the module has barely moved", async () => {
-            const { handler, state } = loadApp({ moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
+            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
             // ~11 m north: inside GPS noise, below the 100 m threshold
             await handler({ body: uplink({ Lat: 42.3399, Lon: -71.0892 }) }, fakeRes());
 
@@ -192,7 +196,7 @@ describe('pushUpLink connection handling', () => {
         });
 
         it("updates the row when the module has moved substantially", async () => {
-            const { handler, state } = loadApp({ moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
+            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
             // ~1.1 km north, well past the threshold
             await handler({ body: uplink({ Lat: 42.3498, Lon: -71.0892 }) }, fakeRes());
 
@@ -203,12 +207,33 @@ describe('pushUpLink connection handling', () => {
         });
 
         it("does not touch the row when the uplink carries no fix", async () => {
-            const { handler, state } = loadApp({ moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
+            const { handler, state } = loadApp({ locationUpdates: true, moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 } });
             await handler({ body: uplink() }, fakeRes());
 
             assert.strictEqual(findUpdate(state), -1);
             assert.ok(!state.rawQueries.some((q) => /SELECT\s+lat,\s*lon/i.test(q)),
                 "should not even read the stored location");
+        });
+
+        it("is OFF by default — a big move writes nothing", async () => {
+            const { handler, state } = loadApp({
+                moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 },
+            });
+            // ~1.1 km away: would update if the feature were enabled
+            await handler({ body: uplink({ Lat: 42.3498, Lon: -71.0892 }) }, fakeRes());
+
+            assert.strictEqual(findUpdate(state), -1,
+                "location updates are disabled; see LOCATION_UPDATES_ENABLED");
+        });
+
+        it("does not even read the stored location when disabled", async () => {
+            const { handler, state } = loadApp({
+                moduleExists: true, storedLocation: { lat: 42.3398, lon: -71.0892 },
+            });
+            await handler({ body: uplink({ Lat: 42.3498, Lon: -71.0892 }) }, fakeRes());
+
+            assert.ok(!state.rawQueries.some((q) => /SELECT\s+lat,\s*lon/i.test(q)),
+                "the disabled path should cost no query");
         });
 
         it("stamps Modules.timestamp when a new module arrives with a fix", async () => {

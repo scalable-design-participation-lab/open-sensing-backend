@@ -27,6 +27,21 @@ pool.on('error', (err) => {
 // rewritten. GPS noise on a stationary module is routinely a few tens of
 // metres, so the default sits well above that: without a floor the row would
 // be rewritten on jitter every time a module reports.
+// Location updates are OFF. Measured over 14 days, the module at "Bajo
+// puente" reported 6 fixes between 1 km and 51 km from its true position —
+// each one appearing twice with identical coordinates, which is a cached or
+// tower-derived position, not GPS scatter. It is mounted under a bridge, so
+// the receiver often cannot see sky. A single such fix clears any sane
+// distance threshold and becomes the module's stored position.
+//
+// Raising the threshold does not help: at 100 m, 200 m or 500 m the stored
+// position still ends up 51 km out, because the outliers exceed all of them.
+// The fix is to stop trusting a single fix; see the median-of-N work on
+// feat/median-location-updates.
+//
+// Set location_updates_enabled=true to turn this back on as it is.
+const LOCATION_UPDATES_ENABLED = process.env.location_updates_enabled === 'true';
+
 const LOCATION_UPDATE_THRESHOLD_M =
     Number(process.env.location_update_threshold_m) > 0
         ? Number(process.env.location_update_threshold_m)
@@ -248,6 +263,10 @@ const checkAndInsertModuleId = async (client, moduleId, lat, lon, scd_co2, ts) =
 // before this it was written once at first sighting and never revisited, so a
 // relocated module kept reporting under its original coordinates forever.
 const updateModuleLocation = async (client, moduleId, lat, lon, ts) => {
+    if (!LOCATION_UPDATES_ENABLED) {
+        return; // see LOCATION_UPDATES_ENABLED above
+    }
+
     const newLat = asCoordinate(lat, 90);
     const newLon = asCoordinate(lon, 180);
     if (newLat === null || newLon === null) {
@@ -317,6 +336,7 @@ const insertFuelGaugeReading = async (client, moduleId, reading, ts) => {
 // above, not through these.
 module.exports = {
     distanceMetres,
+    LOCATION_UPDATES_ENABLED,
     asCoordinate,
     insertFuelGaugeReading,
     LOCATION_UPDATE_THRESHOLD_M,

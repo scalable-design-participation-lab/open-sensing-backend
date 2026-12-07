@@ -155,40 +155,59 @@ functions.http('helloHttp', async (req, res) => {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        await checkAndInsertModuleId(client, ModuleID, Lat, Lon, scd_co2, ts);
+        await checkAndInsertModuleId(client, ModuleID, Lat, Lon, ts);
+
+        // Which sensors this uplink actually wrote a row for. Each name is
+        // pushed inside the same branch as its insert, so the list cannot
+        // drift from what was really stored — which is how modulesensors
+        // went wrong in the first place.
+        const sensorsReporting = [];
 
         // Insert sensor data if present
         if (Temperature !== null) {
             await client.query(insertSen55, [ModuleID, Temperature, Relative_Humidity, VOC, NOx, PM1, PM25, PM4, PM10, ts]);
+            sensorsReporting.push('sen55');
         }
         if (Soil_Moisture !== null) {
             await client.query(insertSoil, [ModuleID, Soil_Moisture, ts]);
+            sensorsReporting.push('soil');
         }
         if (Solar_Input_Current !== null) {
             await client.query(insertCurrent_Sensor, [ModuleID, Solar_Input_Current, ts]);
+            sensorsReporting.push('current_sensor');
         }
         if (Battery_Level !== null) {
             await client.query(insertMicrocontroller, [ModuleID, Battery_Level, ts]);
+            sensorsReporting.push('microcontroller');
         }
         if (Lat !== null) {
             await client.query(insertGPS, [ModuleID, Lat, Lon, ts]);
+            sensorsReporting.push('gps');
         }
         // Either field alone is worth a row. Gating on Local_Temp alone meant
         // firmware that reports voltage without it never reached this table.
         if (Local_Temp !== null || voltage !== null) {
             await client.query(insertBlues, [ModuleID, Local_Temp, voltage ?? Voltage, ts]);
+            sensorsReporting.push('blues_notecard');
         }
         if (bmeTemperature !== null) {
             await client.query(insertBME, [ModuleID, bmeTemperature, bmeHumidity, bmePressure, ts]);
+            sensorsReporting.push('bme_280');
         }
         if (scd_temp !== null) {
             await client.query(insertSCD, [ModuleID, scd_temp, scd_humid, scd_co2, ts]);
+            sensorsReporting.push('scd_41');
         }
-        await insertFuelGaugeReading(client, ModuleID, {
+        if (await insertFuelGaugeReading(client, ModuleID, {
             temp: fuelgage_temp,
             voltage: fuelgage_voltage,
             percent: fuelgage_percent,
-        }, ts);
+        }, ts)) {
+            sensorsReporting.push('stemma_fuel_gauge');
+        }
+
+        await recordSensors(client, ModuleID, sensorsReporting);
+
         console.log(`Data inserted for ModuleID: ${ModuleID} at ${ts}`);
 
         await client.query('COMMIT');
@@ -215,7 +234,7 @@ functions.http('helloHttp', async (req, res) => {
 });
 
 // Function to check if ModuleId exists and insert if it doesn't
-const checkAndInsertModuleId = async (client, moduleId, lat, lon, scd_co2, ts) => {
+const checkAndInsertModuleId = async (client, moduleId, lat, lon, ts) => {
     // Insert the module the first time it is seen. ON CONFLICT rather than
     // WHERE NOT EXISTS because the latter is not atomic: two uplinks from the
     // same new module can both pass the existence check, and the loser then
@@ -235,23 +254,11 @@ const checkAndInsertModuleId = async (client, moduleId, lat, lon, scd_co2, ts) =
     // Execute the query
     const res = await client.query(queryText, [moduleId, lat, lon, hasFix ? ts : null]);
     if (res.rowCount > 0) {
+        // modulesensors is no longer written here. It used to be guessed from
+        // whichever of bme_280/scd_41 this first uplink happened to carry,
+        // which left every row wrong: recordSensors derives it from the rows
+        // actually written, on this uplink and every one after it.
         console.log(`ModuleId ${moduleId} inserted.`);
-
-        // Determine sensors array based on scd_co2
-        let sensors;
-        if (scd_co2 !== null) {
-            sensors = ['sen55', 'scd_41'];
-        } else {
-            sensors = ['sen55', 'bme_280'];
-        }
-
-
-        // Insert into modulesensors
-        await client.query(
-            'INSERT INTO modulesensors (moduleid, sensors) VALUES ($1, $2);',
-            [moduleId, sensors]
-        );
-        console.log(`Inserted into modulesensors: moduleid=${moduleId}, inserted with Lat=${lat}, Lon=${lon}, sensors=${JSON.stringify(sensors)}`);
     } else {
         console.log(`ModuleId ${moduleId} already exists.`);
         await updateModuleLocation(client, moduleId, lat, lon, ts);
@@ -327,9 +334,37 @@ const INSERT_FUEL_GAUGE =
 const insertFuelGaugeReading = async (client, moduleId, reading, ts) => {
     const { temp, voltage, percent } = reading;
     if (temp === null && voltage === null && percent === null) {
-        return;
+        return false;
     }
     await client.query(INSERT_FUEL_GAUGE, [moduleId, temp, voltage, percent, ts]);
+    return true;
+};
+
+// Record which sensors a module is sending data from.
+//
+// The caller passes the sensors that got a row on THIS uplink. They are
+// unioned into whatever is already stored, never replacing it: a module that
+// reports a sensor intermittently keeps it listed between uplinks, and a
+// sensor that has gone quiet is not silently dropped.
+//
+// The WHERE clause makes this a no-op once the set is complete. Without it
+// every uplink would rewrite the row — around 560 pointless writes a day at
+// current volume — to store exactly what was already there.
+const recordSensors = async (client, moduleId, sensors) => {
+    if (sensors.length === 0) {
+        return;
+    }
+    await client.query(
+        `INSERT INTO modulesensors (moduleid, sensors)
+         VALUES ($1, $2)
+         ON CONFLICT (moduleid) DO UPDATE
+         SET sensors = (
+             SELECT array_agg(DISTINCT s ORDER BY s)
+             FROM unnest(modulesensors.sensors || EXCLUDED.sensors) AS s
+         )
+         WHERE NOT (modulesensors.sensors @> EXCLUDED.sensors)`,
+        [moduleId, sensors]
+    );
 };
 
 // Exported for tests; the deployed function is reached through the registration
@@ -339,5 +374,6 @@ module.exports = {
     LOCATION_UPDATES_ENABLED,
     asCoordinate,
     insertFuelGaugeReading,
+    recordSensors,
     LOCATION_UPDATE_THRESHOLD_M,
 };

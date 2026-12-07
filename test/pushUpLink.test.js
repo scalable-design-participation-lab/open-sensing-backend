@@ -263,6 +263,68 @@ describe('pushUpLink connection handling', () => {
         });
     });
 
+    describe("modulesensors", () => {
+        const findRecord = (state) =>
+            state.rawQueries.findIndex((q) => /INSERT INTO modulesensors/i.test(q));
+        const sorted = (a) => [...a].sort();
+
+        it("records exactly the sensors this uplink wrote a row for", async () => {
+            const { handler, state } = loadApp();
+            await handler({ body: uplink({
+                Lat: 19.28, Lon: -99.13, scd_temp: 21.7, voltage: 4.01, fuelgage_percent: 87,
+            }) }, fakeRes());
+
+            const i = findRecord(state);
+            assert.notStrictEqual(i, -1, "modulesensors should be written");
+            assert.deepStrictEqual(sorted(state.params[i][1]),
+                sorted(["sen55", "gps", "scd_41", "blues_notecard", "stemma_fuel_gauge"]));
+        });
+
+        it("records only what a minimal uplink carries", async () => {
+            const { handler, state } = loadApp();
+            await handler({ body: {
+                ID: "imei:864622040846236", Temperature: 21.4, timestamp: 1762900000,
+            } }, fakeRes());
+
+            const i = findRecord(state);
+            assert.deepStrictEqual(state.params[i][1], ["sen55"]);
+        });
+
+        it("writes nothing when the uplink carries no sensor data at all", async () => {
+            const { handler, state } = loadApp();
+            await handler({ body: { ID: "imei:864622040846236", timestamp: 1762900000 } }, fakeRes());
+
+            assert.strictEqual(findRecord(state), -1,
+                "an empty uplink should not touch modulesensors");
+        });
+
+        it("unions with what is stored and skips a no-op write", async () => {
+            const { handler, state } = loadApp();
+            await handler({ body: uplink({ Lat: 19.28, Lon: -99.13 }) }, fakeRes());
+
+            const sql = state.rawQueries[findRecord(state)];
+            assert.match(sql, /ON CONFLICT \(moduleid\) DO UPDATE/i);
+            assert.match(sql, /unnest\(modulesensors\.sensors \|\| EXCLUDED\.sensors\)/i);
+            assert.match(sql, /WHERE NOT \(modulesensors\.sensors @> EXCLUDED\.sensors\)/i,
+                "without this guard every uplink rewrites the row");
+        });
+
+        it("no longer guesses a two-element array for a new module", async () => {
+            const { handler, state } = loadApp({ moduleExists: false });
+            await handler({ body: uplink({ bmeTemperature: 21.9, Lat: 19.28, Lon: -99.13 }) }, fakeRes());
+
+            const i = findRecord(state);
+            // the old code wrote exactly ['sen55','bme_280'] here and ignored gps
+            assert.deepStrictEqual(sorted(state.params[i][1]),
+                sorted(["sen55", "bme_280", "gps"]));
+
+            const unconditional = state.rawQueries.filter(
+                (q) => /INSERT INTO modulesensors/i.test(q) && !/ON CONFLICT/i.test(q));
+            assert.strictEqual(unconditional.length, 0,
+                "the unconditional registration-time insert is gone");
+        });
+    });
+
     describe("fuel gauge and notecard", () => {
         const UPLINK_TS = new Date(1762900000 * 1000);
         const find = (state, table) =>
